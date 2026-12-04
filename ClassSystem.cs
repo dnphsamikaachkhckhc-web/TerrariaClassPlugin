@@ -13,14 +13,15 @@ namespace EyePhase2Sphere
     {
         public override string Name => "EyePhase2Sphere";
         public override string Author => "Shokuya";
-        public override string Description => "Eye of Cthulhu normal AI with invulnerability during Phase 2 transformation only, 12584 max HP full heal, and Phantasmal Spheres every 10s.";
-        public override Version Version => new Version(1, 9, 0, 0);
+        public override string Description => "Eye of Cthulhu normal AI with test invulnerability, 12584 max HP full heal on Phase 2, and Phantasmal Spheres every 10s.";
+        public override Version Version => new Version(1, 12, 0, 0);
+
+        private const bool TestInvulnerable = true;
 
         private class EyeState
         {
             public bool Phase2Triggered = false;
-            public bool IsTransforming = false;
-            public int TransformSafetyTicks = 0;
+            public int ReSyncTicks = 0;
             public int SphereCooldownTicks = 600;
         }
 
@@ -84,44 +85,40 @@ namespace EyePhase2Sphere
                 _eyeStates[npc.whoAmI] = st;
             }
 
-            // เข้าสู่เฟส 2 ครั้งเดียว: เพิ่มเลือดสูงสุดจาก 4641 เป็น 12584, ฮีลเต็ม 100% และเริ่มท่าเปลี่ยนเฟส (อมตะ)
-            if (!st.Phase2Triggered && (npc.life <= 4641 / 2 || npc.ai[0] >= 1f))
+            // สถานะอมตะสำหรับช่วงเทส
+            if (npc.dontTakeDamage != TestInvulnerable)
+            {
+                npc.dontTakeDamage = TestInvulnerable;
+                NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
+            }
+
+            // ตรวจจับเข้าสู่เฟส 2 ครั้งเดียว: เพิ่มเลือดสูงสุดจาก 4641 เป็น 12584 และฮีลเต็ม 100%
+            if (!st.Phase2Triggered && (npc.life <= 4641 / 2 || (npc.ai[0] >= 1f && npc.life < npc.lifeMax)))
             {
                 st.Phase2Triggered = true;
-                st.IsTransforming = true;
-                st.TransformSafetyTicks = 180; // กันค้างสูงสุด 3 วินาที (180 ticks) เผื่อ ai ของบอสไม่เปลี่ยนค่า
+                st.ReSyncTicks = 5;
                 st.SphereCooldownTicks = 600; // ทุก 10 วินาที (600 ticks)
 
                 npc.lifeMax = 12584;
                 npc.life = 12584;
-                npc.dontTakeDamage = true;
+                npc.dontTakeDamage = TestInvulnerable;
 
                 NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
             }
 
-            // ช่วงทำท่าเปลี่ยนเฟส: คงสถานะอมตะจนกว่าจะทำท่าเปลี่ยนเฟสเสร็จ
-            if (st.IsTransforming)
+            // ย้ำซิงก์เลือดสูงสุด 12584 ตอนเริ่มเข้าเฟส 2 กันค่าหลุด
+            if (st.ReSyncTicks > 0)
             {
-                npc.dontTakeDamage = true;
-                st.TransformSafetyTicks--;
+                st.ReSyncTicks--;
+                if (npc.lifeMax != 12584)
+                    npc.lifeMax = 12584;
+                if (npc.dontTakeDamage != TestInvulnerable)
+                    npc.dontTakeDamage = TestInvulnerable;
 
-                // ใน AI ปกติของ Eye of Cthulhu ช่วงเปลี่ยนเฟส ai[0] มักอยู่ช่วง 1f..2f และเมื่อแปลงร่างเสร็จจะไปต่อที่ >= 3f
-                // หรือเมื่อครบเวลาท่าเปลี่ยนเฟส
-                bool finishedAnimation = npc.ai[0] >= 3f || st.TransformSafetyTicks <= 0;
-                if (finishedAnimation)
-                {
-                    st.IsTransforming = false;
-                    npc.dontTakeDamage = false;
-                    NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
-                }
-            }
-            else if (npc.dontTakeDamage)
-            {
-                npc.dontTakeDamage = false;
                 NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
             }
 
-            // เสก Phantasmal Sphere บนตำแหน่งผู้เล่นทุก 10 วินาที โดยไม่ทับ AI ปกติของบอสตา
+            // บอสตาเสก Phantasmal Sphere พุ่งใส่ผู้เล่นทุก 10 วินาที โดยไม่ทับ AI ปกติของบอสตา
             st.SphereCooldownTicks--;
             if (st.SphereCooldownTicks <= 0)
             {
@@ -129,22 +126,24 @@ namespace EyePhase2Sphere
                 Player target = FindNearestAlivePlayer(npc.Center);
                 if (target != null)
                 {
-                    SummonPhantasmalSphereOnPlayer(target);
+                    SummonPhantasmalSphereAtPlayer(target);
                 }
             }
         }
 
-        private void SummonPhantasmalSphereOnPlayer(Player target)
+        private void SummonPhantasmalSphereAtPlayer(Player target)
         {
             if (target == null || !target.active || target.dead)
                 return;
 
-            Vector2 spawnPos = target.Center + new Vector2(0f, -150f);
-            Vector2 velocity = target.Center - spawnPos;
-            if (velocity == Vector2.Zero)
-                velocity = new Vector2(0f, 1f);
-            velocity.Normalize();
-            velocity *= 12f;
+            Vector2 spawnPos = target.Center + new Vector2(0f, -140f);
+            Vector2 dir = target.Center - spawnPos;
+            if (dir == Vector2.Zero)
+                dir = new Vector2(0f, 1f);
+            dir.Normalize();
+
+            float speed = 15f;
+            Vector2 velocity = dir * speed;
 
             int projIndex = Projectile.NewProjectile(
                 (IEntitySource)null,
@@ -153,12 +152,16 @@ namespace EyePhase2Sphere
                 (int)ProjectileID.PhantasmalSphere,
                 45,
                 2f,
-                (int)Main.myPlayer
+                255
             );
 
             if (projIndex >= 0 && projIndex < Main.maxProjectiles)
             {
-                Main.projectile[projIndex].netUpdate = true;
+                Projectile proj = Main.projectile[projIndex];
+                proj.velocity = velocity;
+                proj.hostile = true;
+                proj.friendly = false;
+                proj.netUpdate = true;
                 NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, projIndex);
             }
         }
