@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Terraria;
+using Terraria.DataStructures;
 using Terraria.ID;
 using TerrariaApi.Server;
 
@@ -13,7 +14,7 @@ namespace EyePhase2Pattern
         public override string Name => "EyePhase2Pattern";
         public override string Author => "Shokuya";
         public override string Description => "Eye of Cthulhu Phase 2 rework without chat alerts.";
-        public override Version Version => new Version(1, 2, 0, 0);
+        public override Version Version => new Version(1, 3, 0, 0);
 
         private enum BossPhaseState
         {
@@ -92,13 +93,12 @@ namespace EyePhase2Pattern
                 _eyeStates[npc.whoAmI] = st;
             }
 
-            // เข้าสู่เฟส 2 ครั้งแรก: อมตะชั่วคราว + เพิ่มเลือดสูงสุดจาก 4641 เป็น 12584 และฮีล 100%
             if (!st.Phase2Triggered && (npc.life <= 4641 / 2 || npc.ai[0] >= 1f))
             {
                 st.Phase2Triggered = true;
                 st.State = BossPhaseState.Transitioning;
-                st.StateTimerTicks = 60; // อมตะช่วงเข้าสู่เฟส 2 นาน 1 วินาที (60 ticks)
-                st.SphereCooldownTicks = 600; // เสก Phantasmal Sphere ทุก 10 วินาที (600 ticks)
+                st.StateTimerTicks = 60;
+                st.SphereCooldownTicks = 600;
 
                 npc.lifeMax = 12584;
                 npc.life = 12584;
@@ -125,7 +125,7 @@ namespace EyePhase2Pattern
                     {
                         npc.dontTakeDamage = false;
                         st.State = BossPhaseState.HoverAbovePlayer;
-                        st.StateTimerTicks = 180; // อยู่บนหัวและพุ่งชนภายใน 3 วินาที (180 ticks)
+                        st.StateTimerTicks = 180;
                         NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
                     }
                     break;
@@ -133,7 +133,6 @@ namespace EyePhase2Pattern
                 case BossPhaseState.HoverAbovePlayer:
                     npc.dontTakeDamage = false;
 
-                    // ลอยอยู่เหนือหัวผู้เล่นประมาณ 180px
                     Vector2 abovePos = target.Center + new Vector2(0f, -180f);
                     npc.velocity = (abovePos - npc.Center) * 0.14f;
 
@@ -141,7 +140,6 @@ namespace EyePhase2Pattern
                     if (lookDir != Vector2.Zero)
                         npc.rotation = (float)Math.Atan2(lookDir.Y, lookDir.X) - MathHelper.PiOver2;
 
-                    // เสก Phantasmal Sphere บนหัวผู้เล่นทุกๆ 10 วินาที
                     st.SphereCooldownTicks--;
                     if (st.SphereCooldownTicks <= 0)
                     {
@@ -149,7 +147,6 @@ namespace EyePhase2Pattern
                         SpawnPhantasmalSphereAbovePlayer(target);
                     }
 
-                    // ครบ 3 วินาทีตอนอยู่บนหัว -> พุ่งชนใส่ผู้เล่น
                     st.StateTimerTicks--;
                     if (st.StateTimerTicks <= 0)
                     {
@@ -200,7 +197,7 @@ namespace EyePhase2Pattern
             velocity *= 12f;
 
             int projIndex = Projectile.NewProjectile(
-                NPC.GetNoneSource(),
+                new EntitySource_None(),
                 spawnPos,
                 velocity,
                 ProjectileID.PhantasmalSphere,
