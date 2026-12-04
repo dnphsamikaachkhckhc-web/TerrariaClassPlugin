@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Terraria;
-using Terraria.DataStructures;
 using Terraria.ID;
 using TerrariaApi.Server;
 
@@ -14,7 +13,7 @@ namespace EyePhase2Pattern
         public override string Name => "EyePhase2Pattern";
         public override string Author => "Shokuya";
         public override string Description => "Eye of Cthulhu Phase 2 rework without chat alerts.";
-        public override Version Version => new Version(1, 3, 0, 0);
+        public override Version Version => new Version(1, 4, 0, 0);
 
         private enum BossPhaseState
         {
@@ -93,12 +92,13 @@ namespace EyePhase2Pattern
                 _eyeStates[npc.whoAmI] = st;
             }
 
+            // เข้าสู่เฟส 2 ครั้งแรก: อมตะชั่วคราว + เพิ่มเลือดสูงสุดจาก 4641 เป็น 12584 และฮีล 100%
             if (!st.Phase2Triggered && (npc.life <= 4641 / 2 || npc.ai[0] >= 1f))
             {
                 st.Phase2Triggered = true;
                 st.State = BossPhaseState.Transitioning;
-                st.StateTimerTicks = 60;
-                st.SphereCooldownTicks = 600;
+                st.StateTimerTicks = 60; // อมตะช่วงเข้าสู่เฟส 2 นาน 1 วินาที (60 ticks)
+                st.SphereCooldownTicks = 600; // เสก Phantasmal Sphere ทุก 10 วินาที (600 ticks)
 
                 npc.lifeMax = 12584;
                 npc.life = 12584;
@@ -125,7 +125,7 @@ namespace EyePhase2Pattern
                     {
                         npc.dontTakeDamage = false;
                         st.State = BossPhaseState.HoverAbovePlayer;
-                        st.StateTimerTicks = 180;
+                        st.StateTimerTicks = 180; // อยู่บนหัวและพุ่งชนภายใน 3 วินาที (180 ticks)
                         NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
                     }
                     break;
@@ -197,9 +197,10 @@ namespace EyePhase2Pattern
             velocity *= 12f;
 
             int projIndex = Projectile.NewProjectile(
-                new EntitySource_None(),
-                spawnPos,
-                velocity,
+                spawnPos.X,
+                spawnPos.Y,
+                velocity.X,
+                velocity.Y,
                 ProjectileID.PhantasmalSphere,
                 45,
                 2f,
