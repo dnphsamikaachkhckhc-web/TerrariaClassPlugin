@@ -1,396 +1,219 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Reflection;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
 using TerrariaApi.Server;
-using TShockAPI;
 
-namespace BossFireworksPlugin
+namespace EyePhase2Pattern
 {
     [ApiVersion(2, 1)]
-    public class BossFireworks : TerrariaPlugin
+    public class EyePhase2Pattern : TerrariaPlugin
     {
-        public override string Name => "BossFireworks";
+        public override string Name => "EyePhase2Pattern";
         public override string Author => "Shokuya";
-        public override string Description => "Launch fireworks, show boss damage, and grant 100% Master Mode boss pet on solo kills (excluding event bosses).";
-        public override Version Version => new Version(1, 5, 0, 0);
+        public override string Description => "Eye of Cthulhu Phase 2 rework without chat alerts.";
+        public override Version Version => new Version(1, 1, 0, 0);
 
-        private readonly Random _rng = new Random();
-        private readonly HashSet<int> _processedBosses = new HashSet<int>();
-
-        // เก็บดาเมจแยกตาม [key ของบอส] -> [ชื่อผู้เล่น -> ดาเมจรวม]
-        private readonly Dictionary<int, Dictionary<string, long>> _bossDamageTracker =
-            new Dictionary<int, Dictionary<string, long>>();
-
-        private static readonly int[] FireworkIds =
+        private enum BossPhaseState
         {
-            ProjectileID.RocketFireworkRed,
-            ProjectileID.RocketFireworkGreen,
-            ProjectileID.RocketFireworkBlue,
-            ProjectileID.RocketFireworkYellow
-        };
+            Normal,
+            Transitioning,
+            HoverAbovePlayer,
+            Dashing
+        }
 
-        // บอสอีเวนต์ที่จะยกเว้นไม่แจกสัตว์เลี้ยง
-        private static readonly HashSet<int> EventBossIds = new HashSet<int>
+        private class EyeState
         {
-            // Old One's Army
-            NPCID.DD2DarkMageT1,
-            NPCID.DD2DarkMageT3,
-            NPCID.DD2OgreT2,
-            NPCID.DD2OgreT3,
-            NPCID.DD2Betsy,
+            public bool Phase2Triggered = false;
+            public BossPhaseState State = BossPhaseState.Normal;
+            public int StateTimerTicks = 0;
+            public int SphereCooldownTicks = 0;
+            public Vector2 DashDirection = Vector2.Zero;
+        }
 
-            // Pumpkin Moon
-            NPCID.MourningWood,
-            NPCID.Pumpking,
+        private readonly Dictionary<int, EyeState> _eyeStates = new Dictionary<int, EyeState>();
 
-            // Frost Moon
-            NPCID.Everscream,
-            NPCID.SantaNK1,
-            NPCID.IceQueen,
-
-            // Pirate Invasion
-            NPCID.PirateShip,
-
-            // Martian Madness
-            NPCID.MartianSaucer,
-            NPCID.MartianSaucerCore
-        };
-
-        // ตารางบอสหลัก -> ไอเทมสัตว์เลี้ยง Master Mode
-        private static readonly Dictionary<int, int> MasterBossPetItems = new Dictionary<int, int>
-        {
-            { NPCID.KingSlime, ItemID.KingSlimePetItem },
-            { NPCID.EyeofCthulhu, ItemID.EyeOfCthulhuPetItem },
-            { NPCID.EaterofWorldsHead, ItemID.EaterOfWorldsPetItem },
-            { NPCID.EaterofWorldsBody, ItemID.EaterOfWorldsPetItem },
-            { NPCID.EaterofWorldsTail, ItemID.EaterOfWorldsPetItem },
-            { NPCID.BrainofCthulhu, ItemID.BrainOfCthulhuPetItem },
-            { NPCID.QueenBee, ItemID.QueenBeePetItem },
-            { NPCID.SkeletronHead, ItemID.SkeletronPetItem },
-            { NPCID.Deerclops, ItemID.DeerclopsPetItem },
-            { NPCID.WallofFlesh, ItemID.WallOfFleshGoatMountItem },
-            { NPCID.QueenSlimeBoss, ItemID.QueenSlimePetItem },
-            { NPCID.Retinazer, ItemID.TwinsPetItem },
-            { NPCID.Spazmatism, ItemID.TwinsPetItem },
-            { NPCID.TheDestroyer, ItemID.DestroyerPetItem },
-            { NPCID.SkeletronPrime, ItemID.SkeletronPrimePetItem },
-            { NPCID.Plantera, ItemID.PlanteraPetItem },
-            { NPCID.Golem, ItemID.GolemPetItem },
-            { NPCID.DukeFishron, ItemID.DukeFishronPetItem },
-            { NPCID.HallowBoss, ItemID.FairyQueenPetItem },
-            { NPCID.CultistBoss, ItemID.LunaticCultistPetItem },
-            { NPCID.MoonLordCore, ItemID.MoonLordPetItem }
-        };
-
-        public BossFireworks(Main game) : base(game) { }
+        public EyePhase2Pattern(Main game) : base(game) { }
 
         public override void Initialize()
         {
-            ServerApi.Hooks.NpcStrike.Register(this, OnNpcStrike);
             ServerApi.Hooks.NpcAIUpdate.Register(this, OnNpcAIUpdate);
             ServerApi.Hooks.NpcKilled.Register(this, OnNpcKilled);
-            ServerApi.Hooks.GameUpdate.Register(this, OnGameUpdate);
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                ServerApi.Hooks.NpcStrike.Deregister(this, OnNpcStrike);
                 ServerApi.Hooks.NpcAIUpdate.Deregister(this, OnNpcAIUpdate);
                 ServerApi.Hooks.NpcKilled.Deregister(this, OnNpcKilled);
-                ServerApi.Hooks.GameUpdate.Deregister(this, OnGameUpdate);
             }
             base.Dispose(disposing);
         }
 
-        private void OnNpcStrike(NpcStrikeEventArgs args)
-        {
-            NPC npc = args.Npc;
-            if (npc == null || !npc.active || !IsTrackedBoss(npc))
-                return;
-
-            string playerName = GetAttackerName(args);
-            if (string.IsNullOrWhiteSpace(playerName))
-                return;
-
-            int damage = Math.Max(0, args.Damage);
-            if (damage <= 0)
-                return;
-
-            int trackingKey = GetBossTrackingKey(npc);
-
-            if (!_bossDamageTracker.TryGetValue(trackingKey, out Dictionary<string, long> damageByPlayer))
-            {
-                damageByPlayer = new Dictionary<string, long>();
-                _bossDamageTracker[trackingKey] = damageByPlayer;
-            }
-
-            if (damageByPlayer.TryGetValue(playerName, out long currentDamage))
-                damageByPlayer[playerName] = currentDamage + damage;
-            else
-                damageByPlayer[playerName] = damage;
-        }
-
-        private bool IsTrackedBoss(NPC npc)
-        {
-            return npc.boss ||
-                   npc.type == NPCID.EaterofWorldsHead ||
-                   npc.type == NPCID.EaterofWorldsBody ||
-                   npc.type == NPCID.EaterofWorldsTail;
-        }
-
-        private int GetBossTrackingKey(NPC npc)
-        {
-            if (npc.type == NPCID.EaterofWorldsHead ||
-                npc.type == NPCID.EaterofWorldsBody ||
-                npc.type == NPCID.EaterofWorldsTail)
-            {
-                return -NPCID.EaterofWorldsHead;
-            }
-
-            if (npc.type == NPCID.Retinazer || npc.type == NPCID.Spazmatism)
-            {
-                return -NPCID.Retinazer;
-            }
-
-            return npc.whoAmI;
-        }
-
-        private string GetAttackerName(NpcStrikeEventArgs args)
-        {
-            if (args.Player != null && args.Player.active && !string.IsNullOrWhiteSpace(args.Player.name))
-                return args.Player.name;
-
-            if (args.Npc != null && args.Npc.lastInteraction >= 0 && args.Npc.lastInteraction < Main.maxPlayers)
-            {
-                Player lastPlayer = Main.player[args.Npc.lastInteraction];
-                if (lastPlayer != null && lastPlayer.active && !string.IsNullOrWhiteSpace(lastPlayer.name))
-                    return lastPlayer.name;
-            }
-
-            return null;
-        }
-
-        private void OnGameUpdate(EventArgs args)
-        {
-            for (int i = 0; i < Main.maxNPCs; i++)
-            {
-                NPC npc = Main.npc[i];
-                if (npc == null || !npc.active || !IsTrackedBoss(npc))
-                {
-                    if (_processedBosses.Remove(i))
-                    {
-                        _bossDamageTracker.Remove(i);
-                    }
-                }
-            }
-        }
-
-        private static NPC ExtractNpcFromArgs(EventArgs args)
-        {
-            if (args == null)
-                return null;
-
-            Type t = args.GetType();
-            PropertyInfo prop = t.GetProperty("Npc", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-            if (prop?.GetValue(args) is NPC propNpc)
-                return propNpc;
-
-            FieldInfo field = t.GetField("Npc", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-            if (field?.GetValue(args) is NPC fieldNpc)
-                return fieldNpc;
-
-            return null;
-        }
-
-        private void OnNpcAIUpdate(EventArgs args)
-        {
-            NPC npc = ExtractNpcFromArgs(args);
-            if (npc == null || !npc.active || !IsTrackedBoss(npc))
-                return;
-
-            if (npc.life <= 0)
-            {
-                HandleBossDefeated(npc);
-            }
-        }
-
         private void OnNpcKilled(NpcKilledEventArgs args)
         {
-            if (args?.npc == null)
-                return;
+            if (args?.npc != null)
+                _eyeStates.Remove(args.npc.whoAmI);
+        }
 
+        private Player FindNearestAlivePlayer(Vector2 origin)
+        {
+            Player best = null;
+            float bestDist = float.MaxValue;
+
+            for (int i = 0; i < Main.maxPlayers; i++)
+            {
+                Player p = Main.player[i];
+                if (p != null && p.active && !p.dead)
+                {
+                    float dist = Vector2.Distance(origin, p.Center);
+                    if (dist < bestDist)
+                    {
+                        bestDist = dist;
+                        best = p;
+                    }
+                }
+            }
+
+            return best;
+        }
+
+        private void OnNpcAIUpdate(NpcAIUpdateEventArgs args)
+        {
             NPC npc = args.npc;
-            if (!IsTrackedBoss(npc))
+            if (npc == null || !npc.active || npc.type != NPCID.EyeofCthulhu)
                 return;
 
-            HandleBossDefeated(npc);
-        }
-
-        private void HandleBossDefeated(NPC boss)
-        {
-            if (!IsBossFullyDefeated(boss))
-                return;
-
-            int trackingKey = GetBossTrackingKey(boss);
-            if (!_processedBosses.Add(trackingKey))
-                return;
-
-            SpawnBossFireworks(boss);
-            BroadcastDefeatAndReward(boss, trackingKey);
-            _bossDamageTracker.Remove(trackingKey);
-        }
-
-        private bool IsBossFullyDefeated(NPC boss)
-        {
-            if (boss.type == NPCID.EaterofWorldsHead ||
-                boss.type == NPCID.EaterofWorldsBody ||
-                boss.type == NPCID.EaterofWorldsTail)
+            if (!_eyeStates.TryGetValue(npc.whoAmI, out EyeState st))
             {
-                for (int i = 0; i < Main.maxNPCs; i++)
-                {
-                    if (i == boss.whoAmI) continue;
-                    NPC other = Main.npc[i];
-                    if (other != null && other.active && other.life > 0 &&
-                        (other.type == NPCID.EaterofWorldsHead ||
-                         other.type == NPCID.EaterofWorldsBody ||
-                         other.type == NPCID.EaterofWorldsTail))
+                st = new EyeState();
+                _eyeStates[npc.whoAmI] = st;
+            }
+
+            // เข้าสู่เฟส 2 ครั้งแรก: อมตะชั่วคราว + เพิ่มเลือดสูงสุดเป็น 12584 และฮีลเต็ม 100%
+            if (!st.Phase2Triggered && (npc.life <= 4641 / 2 || npc.ai[0] >= 1f))
+            {
+                st.Phase2Triggered = true;
+                st.State = BossPhaseState.Transitioning;
+                st.StateTimerTicks = 60; // อมตะช่วงเข้าสู่เฟส 2 นาน 1 วินาที (60 ticks)
+                st.SphereCooldownTicks = 600; // เสก Phantasmal Sphere ทุก 10 วินาที (600 ticks)
+
+                npc.lifeMax = 12584;
+                npc.life = 12584;
+                npc.dontTakeDamage = true;
+
+                NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
+            }
+
+            if (!st.Phase2Triggered)
+                return;
+
+            Player target = FindNearestAlivePlayer(npc.Center);
+            if (target == null)
+                return;
+
+            switch (st.State)
+            {
+                case BossPhaseState.Transitioning:
+                    npc.dontTakeDamage = true;
+                    npc.velocity *= 0.85f;
+                    st.StateTimerTicks--;
+
+                    if (st.StateTimerTicks <= 0)
                     {
-                        return false;
+                        npc.dontTakeDamage = false;
+                        st.State = BossPhaseState.HoverAbovePlayer;
+                        st.StateTimerTicks = 180; // อยู่บนหัวและพุ่งชนภายใน 3 วินาที (180 ticks)
+                        NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
                     }
-                }
-            }
+                    break;
 
-            if (boss.type == NPCID.Retinazer || boss.type == NPCID.Spazmatism)
-            {
-                int siblingType = boss.type == NPCID.Retinazer ? NPCID.Spazmatism : NPCID.Retinazer;
-                for (int i = 0; i < Main.maxNPCs; i++)
-                {
-                    if (i == boss.whoAmI) continue;
-                    NPC other = Main.npc[i];
-                    if (other != null && other.active && other.life > 0 && other.type == siblingType)
+                case BossPhaseState.HoverAbovePlayer:
+                    npc.dontTakeDamage = false;
+
+                    // ลอยอยู่เหนือหัวผู้เล่นประมาณ 180px
+                    Vector2 abovePos = target.Center + new Vector2(0f, -180f);
+                    npc.velocity = (abovePos - npc.Center) * 0.14f;
+
+                    Vector2 lookDir = target.Center - npc.Center;
+                    if (lookDir != Vector2.Zero)
+                        npc.rotation = (float)Math.Atan2(lookDir.Y, lookDir.X) - MathHelper.PiOver2;
+
+                    // เสก Phantasmal Sphere บนหัวผู้เล่นทุกๆ 10 วินาที
+                    st.SphereCooldownTicks--;
+                    if (st.SphereCooldownTicks <= 0)
                     {
-                        return false;
+                        st.SphereCooldownTicks = 600;
+                        SpawnPhantasmalSphereAbovePlayer(target);
                     }
-                }
-            }
 
-            return true;
-        }
+                    // ครบ 3 วินาทีตอนอยู่บนหัว -> พุ่งชนใส่ผู้เล่น
+                    st.StateTimerTicks--;
+                    if (st.StateTimerTicks <= 0)
+                    {
+                        Vector2 dashVec = target.Center - npc.Center;
+                        if (dashVec == Vector2.Zero)
+                            dashVec = new Vector2(0f, 1f);
+                        dashVec.Normalize();
 
-        private void SpawnBossFireworks(NPC boss)
-        {
-            int fireworkCount = 12;
-            Vector2 center = boss.Center;
+                        st.DashDirection = dashVec;
+                        npc.velocity = st.DashDirection * 24f;
+                        st.State = BossPhaseState.Dashing;
+                        st.StateTimerTicks = 35;
+                        NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
+                    }
+                    break;
 
-            for (int i = 0; i < fireworkCount; i++)
-            {
-                int projType = FireworkIds[_rng.Next(FireworkIds.Length)];
+                case BossPhaseState.Dashing:
+                    npc.velocity = st.DashDirection * 24f;
+                    npc.rotation = (float)Math.Atan2(npc.velocity.Y, npc.velocity.X) - MathHelper.PiOver2;
 
-                float offsetX = _rng.Next(-90, 91);
-                float offsetY = _rng.Next(-30, 31);
-                float velX = (float)(_rng.NextDouble() * 4.0 - 2.0);
-                float velY = -((float)(_rng.NextDouble() * 6.0 + 7.0));
+                    st.SphereCooldownTicks--;
+                    if (st.SphereCooldownTicks <= 0)
+                    {
+                        st.SphereCooldownTicks = 600;
+                        SpawnPhantasmalSphereAbovePlayer(target);
+                    }
 
-                int index = Projectile.NewProjectile(
-                    NPC.GetBossSpawnSource(boss.whoAmI),
-                    center.X + offsetX,
-                    center.Y + offsetY,
-                    velX,
-                    velY,
-                    projType,
-                    0,
-                    0f,
-                    Main.myPlayer
-                );
-
-                if (index >= 0 && index < Main.maxProjectiles)
-                {
-                    Main.projectile[index].friendly = true;
-                    Main.projectile[index].hostile = false;
-                    NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, index);
-                }
-            }
-
-            TSPlayer.All.SendInfoMessage($"[FIREWORKS] {boss.FullName.ToUpperInvariant()} HAS BEEN DEFEATED! FIREWORKS LAUNCHING!");
-        }
-
-        private void BroadcastDefeatAndReward(NPC boss, int trackingKey)
-        {
-            int activePlayersCount = TShock.Players.Count(p => p != null && p.Active);
-
-            Dictionary<string, long> damageMap = _bossDamageTracker.TryGetValue(trackingKey, out var map)
-                ? map
-                : new Dictionary<string, long>();
-
-            bool isSolo = (damageMap.Count == 1) || (activePlayersCount == 1 && damageMap.Count <= 1);
-
-            if (isSolo)
-            {
-                TSPlayer.All.SendSuccessMessage("YOU SOLOED THE BOSS? THAT'S INSANE!!!!! :3");
-                TSPlayer.All.SendSuccessMessage("OMGGGGGGG");
-
-                TryGrantSoloMasterPet(boss, damageMap);
-            }
-            else
-            {
-                TSPlayer.All.SendSuccessMessage("YEPPPPP YOU GUYS DEFEATED THE BOSS >:D");
-            }
-
-            if (damageMap.Count == 0)
-            {
-                TSPlayer.All.SendInfoMessage("BOSS DAMAGE: NO RECORDED PLAYER DAMAGE.");
-                return;
-            }
-
-            List<KeyValuePair<string, long>> sortedDamage = damageMap
-                .OrderByDescending(kv => kv.Value)
-                .ToList();
-
-            TSPlayer.All.SendInfoMessage($"=== {boss.FullName.ToUpperInvariant()} DAMAGE BREAKDOWN ===");
-            int rank = 1;
-            foreach (var entry in sortedDamage)
-            {
-                TSPlayer.All.SendInfoMessage($"{rank}. {entry.Key.ToUpperInvariant()}: {entry.Value:N0} DMG");
-                rank++;
+                    st.StateTimerTicks--;
+                    if (st.StateTimerTicks <= 0)
+                    {
+                        st.State = BossPhaseState.HoverAbovePlayer;
+                        st.StateTimerTicks = 180;
+                    }
+                    break;
             }
         }
 
-        private void TryGrantSoloMasterPet(NPC boss, Dictionary<string, long> damageMap)
+        private void SpawnPhantasmalSphereAbovePlayer(Player target)
         {
-            if (EventBossIds.Contains(boss.type))
+            if (target == null || !target.active || target.dead)
                 return;
 
-            if (!MasterBossPetItems.TryGetValue(boss.type, out int petItemId))
-                return;
+            Vector2 spawnPos = target.Center + new Vector2(0f, -150f);
+            Vector2 velocity = target.Center - spawnPos;
+            if (velocity == Vector2.Zero)
+                velocity = new Vector2(0f, 1f);
+            velocity.Normalize();
+            velocity *= 12f;
 
-            TSPlayer soloPlayer = null;
-
-            if (damageMap.Count == 1)
-            {
-                string soloName = damageMap.Keys.First();
-                soloPlayer = TShock.Players.FirstOrDefault(p =>
-                    p != null && p.Active && p.Name.Equals(soloName, StringComparison.OrdinalIgnoreCase));
-            }
-            else
-            {
-                soloPlayer = TShock.Players.FirstOrDefault(p => p != null && p.Active);
-            }
-
-            if (soloPlayer == null)
-                return;
-
-            soloPlayer.GiveItem(petItemId, 1);
-
-            string itemName = Lang.GetItemNameValue(petItemId);
-            TSPlayer.All.SendSuccessMessage(
-                $"[SOLO REWARD] {soloPlayer.Name.ToUpperInvariant()} RECEIVED 100% MASTER BOSS PET: {itemName.ToUpperInvariant()}!"
+            int projIndex = Projectile.NewProjectile(
+                NPC.GetNoneSource(),
+                spawnPos,
+                velocity,
+                ProjectileID.PhantasmalSphere,
+                45,
+                2f,
+                Main.myPlayer
             );
+
+            if (projIndex >= 0 && projIndex < Main.maxProjectiles)
+            {
+                Main.projectile[projIndex].netUpdate = true;
+                NetMessage.SendData(MessageID.SyncProjectile, -1, -1, null, projIndex);
+            }
         }
     }
 }
