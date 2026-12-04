@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
+using System.IO;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -14,9 +14,6 @@ namespace IpLimitPlugin
     [ApiVersion(2, 1)]
     public class IpLimitPlugin : TerrariaPlugin
     {
-        // จำกัดให้ 1 IP เข้าได้แค่ 1 ตัวละคร
-        private const int MaxPlayersPerIp = 1;
-
         // ใส่ IP ของแอดมินที่ต้องการยกเว้นไว้ตรงนี้
         private static readonly HashSet<string> AdminIps = new HashSet<string>
         {
@@ -31,15 +28,21 @@ namespace IpLimitPlugin
         private static readonly ConcurrentDictionary<string, (bool IsVpn, DateTime ExpireAt)> IpCache
             = new ConcurrentDictionary<string, (bool, DateTime)>();
 
-        public override string Name => "IpLimitAndAntiVpn";
-        public override Version Version => new Version(1, 3, 0);
+        // เก็บ IP -> ชื่อตัวละครตัวแรกที่เข้าเซิร์ฟเวอร์
+        private ConcurrentDictionary<string, string> LockedCharacters = new ConcurrentDictionary<string, string>();
+        private readonly object FileLock = new object();
+        private string LockFilePath => Path.Combine(TShock.SavePath, "ip_character_lock.json");
+
+        public override string Name => "IpCharacterLockAndAntiVpn";
+        public override Version Version => new Version(1, 4, 0);
         public override string Author => "Shokuya";
-        public override string Description => "Limit 1 player per IP, block VPN/Proxy, with Admin IP whitelist.";
+        public override string Description => "Lock each IP to its first character, block VPN/Proxy, with Admin IP whitelist.";
 
         public IpLimitPlugin(Main game) : base(game) { }
 
         public override void Initialize()
         {
+            LoadLockedCharacters();
             ServerApi.Hooks.ServerJoin.Register(this, OnServerJoin);
         }
 
@@ -55,28 +58,76 @@ namespace IpLimitPlugin
         private void OnServerJoin(JoinEventArgs args)
         {
             var player = TShock.Players[args.Who];
-            if (player == null || string.IsNullOrEmpty(player.IP))
+            if (player == null || string.IsNullOrEmpty(player.IP) || string.IsNullOrEmpty(player.Name))
                 return;
 
             string joiningIp = player.IP;
+            string characterName = player.Name;
 
             // ยกเว้น IP แอดมิน, สิทธิ์ iplimit.bypass และ IP วงแลน
             if (IsAdminBypass(player, joiningIp) || IsPrivateOrLocalIp(joiningIp))
                 return;
 
-            // 1. เช็กจำนวนตัวละครต่อ 1 IP (ห้ามเกิน 1 ตัว)
-            int sameIpCount = TShock.Players
-                .Count(p => p != null && p.Active && p.Index != player.Index && p.IP == joiningIp);
-
-            if (sameIpCount >= MaxPlayersPerIp)
+            // 1. เช็กว่า IP นี้เคยผูกกับตัวละครอื่นไว้หรือไม่
+            if (LockedCharacters.TryGetValue(joiningIp, out string boundCharacter))
             {
-                player.Kick("ห้ามนำตัวละครเข้าเซิร์ฟเวอร์เกิน 1 ตัวต่อ 1 IP!");
-                args.Handled = true;
-                return;
+                if (!string.Equals(boundCharacter, characterName, StringComparison.OrdinalIgnoreCase))
+                {
+                    player.Kick($"IP นี้ถูกผูกกับตัวละคร \"{boundCharacter}\" แล้ว ไม่สามารถเปลี่ยนไปใช้ตัวละครอื่นได้!");
+                    args.Handled = true;
+                    return;
+                }
+            }
+            else
+            {
+                // เข้าครั้งแรกจาก IP นี้ -> ผูกกับตัวละครนี้ทันทีและบันทึกลงไฟล์
+                LockedCharacters[joiningIp] = characterName;
+                SaveLockedCharacters();
             }
 
             // 2. เช็ก VPN / Proxy
             _ = CheckAndKickVpnAsync(args.Who, joiningIp);
+        }
+
+        private void LoadLockedCharacters()
+        {
+            try
+            {
+                lock (FileLock)
+                {
+                    if (!File.Exists(LockFilePath))
+                        return;
+
+                    string json = File.ReadAllText(LockFilePath);
+                    var dict = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
+                    if (dict != null)
+                    {
+                        LockedCharacters = new ConcurrentDictionary<string, string>(dict, StringComparer.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TShock.Log.ConsoleError($"[IpCharacterLock] Failed to load lock file: {ex.Message}");
+            }
+        }
+
+        private void SaveLockedCharacters()
+        {
+            try
+            {
+                lock (FileLock)
+                {
+                    Directory.CreateDirectory(TShock.SavePath);
+                    var snapshot = new Dictionary<string, string>(LockedCharacters);
+                    string json = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
+                    File.WriteAllText(LockFilePath, json);
+                }
+            }
+            catch (Exception ex)
+            {
+                TShock.Log.ConsoleError($"[IpCharacterLock] Failed to save lock file: {ex.Message}");
+            }
         }
 
         private bool IsAdminBypass(TSPlayer player, string ip)
@@ -96,12 +147,12 @@ namespace IpLimitPlugin
                 if (player != null && player.Active && player.IP == ip && !IsAdminBypass(player, ip))
                 {
                     player.Kick("ไม่อนุญาตให้ใช้ VPN หรือ Proxy เข้าเซิร์ฟเวอร์!");
-                    TShock.Log.ConsoleInfo($"[IpLimitAndAntiVpn] Kicked {player.Name} ({ip}) - VPN/Proxy detected.");
+                    TShock.Log.ConsoleInfo($"[IpCharacterLock] Kicked {player.Name} ({ip}) - VPN/Proxy detected.");
                 }
             }
             catch (Exception ex)
             {
-                TShock.Log.ConsoleError($"[IpLimitAndAntiVpn] VPN check error for {ip}: {ex.Message}");
+                TShock.Log.ConsoleError($"[IpCharacterLock] VPN check error for {ip}: {ex.Message}");
             }
         }
 
