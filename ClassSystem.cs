@@ -13,7 +13,7 @@ namespace EyePhase2Pattern
         public override string Name => "EyePhase2Pattern";
         public override string Author => "Shokuya";
         public override string Description => "Eye of Cthulhu Phase 2 rework without chat alerts.";
-        public override Version Version => new Version(1, 1, 0, 0);
+        public override Version Version => new Version(1, 2, 0, 0);
 
         private enum BossPhaseState
         {
@@ -80,9 +80,9 @@ namespace EyePhase2Pattern
             return best;
         }
 
-        private void OnNpcAIUpdate(NpcAIUpdateEventArgs args)
+        private void OnNpcAIUpdate(NpcAiUpdateEventArgs args)
         {
-            NPC npc = args.npc;
+            NPC npc = args.Npc;
             if (npc == null || !npc.active || npc.type != NPCID.EyeofCthulhu)
                 return;
 
@@ -92,7 +92,7 @@ namespace EyePhase2Pattern
                 _eyeStates[npc.whoAmI] = st;
             }
 
-            // เข้าสู่เฟส 2 ครั้งแรก: อมตะชั่วคราว + เพิ่มเลือดสูงสุดเป็น 12584 และฮีลเต็ม 100%
+            // เข้าสู่เฟส 2 ครั้งแรก: อมตะชั่วคราว + เพิ่มเลือดสูงสุดจาก 4641 เป็น 12584 และฮีล 100%
             if (!st.Phase2Triggered && (npc.life <= 4641 / 2 || npc.ai[0] >= 1f))
             {
                 st.Phase2Triggered = true;
