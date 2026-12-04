@@ -1,195 +1,380 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.IO;
-using System.Net.Http;
-using System.Text.Json;
-using System.Threading.Tasks;
+using System.Linq;
+using Microsoft.Xna.Framework;
 using Terraria;
+using Terraria.ID;
 using TerrariaApi.Server;
 using TShockAPI;
 
-namespace IpLimitPlugin
+namespace BossFireworksPlugin
 {
     [ApiVersion(2, 1)]
-    public class IpLimitPlugin : TerrariaPlugin
+    public class BossFireworks : TerrariaPlugin
     {
-        // ใส่ IP ของแอดมินที่ต้องการยกเว้นไว้ตรงนี้
-        private static readonly HashSet<string> AdminIps = new HashSet<string>
-        {
-            "123.45.67.89"
-        };
-
-        private static readonly HttpClient Http = new HttpClient
-        {
-            Timeout = TimeSpan.FromSeconds(4)
-        };
-
-        private static readonly ConcurrentDictionary<string, (bool IsVpn, DateTime ExpireAt)> IpCache
-            = new ConcurrentDictionary<string, (bool, DateTime)>();
-
-        // เก็บ IP -> ชื่อตัวละครตัวแรกที่เข้าเซิร์ฟเวอร์
-        private ConcurrentDictionary<string, string> LockedCharacters = new ConcurrentDictionary<string, string>();
-        private readonly object FileLock = new object();
-        private string LockFilePath => Path.Combine(TShock.SavePath, "ip_character_lock.json");
-
-        public override string Name => "IpCharacterLockAndAntiVpn";
-        public override Version Version => new Version(1, 4, 0);
+        public override string Name => "BossFireworks";
         public override string Author => "Shokuya";
-        public override string Description => "Lock each IP to its first character, block VPN/Proxy, with Admin IP whitelist.";
+        public override string Description => "Launch fireworks, show boss damage, and grant 100% Master Mode boss pet on solo kills (excluding event bosses).";
+        public override Version Version => new Version(1, 2, 0, 0);
 
-        public IpLimitPlugin(Main game) : base(game) { }
+        private readonly Random _rng = new Random();
+        private readonly HashSet<int> _processedBosses = new HashSet<int>();
+
+        // เก็บดาเมจแยกตาม [whoAmI ของบอส] -> [ชื่อผู้เล่น -> ดาเมจรวม]
+        private readonly Dictionary<int, Dictionary<string, long>> _bossDamageTracker =
+            new Dictionary<int, Dictionary<string, long>>();
+
+        private static readonly int[] FireworkIds =
+        {
+            ProjectileID.RocketFireworkRed,
+            ProjectileID.RocketFireworkGreen,
+            ProjectileID.RocketFireworkBlue,
+            ProjectileID.RocketFireworkYellow
+        };
+
+        // บอสอีเวนต์ที่จะยกเว้นไม่แจกสัตว์เลี้ยง
+        private static readonly HashSet<int> EventBossIds = new HashSet<int>
+        {
+            // Old One's Army
+            NPCID.DD2DarkMageT1,
+            NPCID.DD2DarkMageT3,
+            NPCID.DD2OgreT2,
+            NPCID.DD2OgreT3,
+            NPCID.DD2Betsy,
+
+            // Pumpkin Moon
+            NPCID.MourningWood,
+            NPCID.Pumpking,
+
+            // Frost Moon
+            NPCID.Everscream,
+            NPCID.SantaNK1,
+            NPCID.IceQueen,
+
+            // Pirate Invasion
+            NPCID.PirateShip,
+
+            // Martian Madness
+            NPCID.MartianSaucer,
+            NPCID.MartianSaucerCore
+        };
+
+        // ตารางบอสหลัก -> ไอเทมสัตว์เลี้ยง Master Mode
+        private static readonly Dictionary<int, int> MasterBossPetItems = new Dictionary<int, int>
+        {
+            { NPCID.KingSlime, ItemID.KingSlimePetItem },
+            { NPCID.EyeofCthulhu, ItemID.EyeOfCthulhuPetItem },
+            { NPCID.EaterofWorldsHead, ItemID.EaterOfWorldsPetItem },
+            { NPCID.EaterofWorldsBody, ItemID.EaterOfWorldsPetItem },
+            { NPCID.EaterofWorldsTail, ItemID.EaterOfWorldsPetItem },
+            { NPCID.BrainofCthulhu, ItemID.BrainOfCthulhuPetItem },
+            { NPCID.QueenBee, ItemID.QueenBeePetItem },
+            { NPCID.SkeletronHead, ItemID.SkeletronPetItem },
+            { NPCID.Deerclops, ItemID.DeerclopsPetItem },
+            { NPCID.WallofFlesh, ItemID.WallOfFleshGoatMountItem },
+            { NPCID.QueenSlimeBoss, ItemID.QueenSlimePetItem },
+            { NPCID.Retinazer, ItemID.TwinsPetItem },
+            { NPCID.Spazmatism, ItemID.TwinsPetItem },
+            { NPCID.TheDestroyer, ItemID.DestroyerPetItem },
+            { NPCID.SkeletronPrime, ItemID.SkeletronPrimePetItem },
+            { NPCID.Plantera, ItemID.PlanteraPetItem },
+            { NPCID.Golem, ItemID.GolemPetItem },
+            { NPCID.DukeFishron, ItemID.DukeFishronPetItem },
+            { NPCID.HallowBoss, ItemID.FairyQueenPetItem },
+            { NPCID.CultistBoss, ItemID.LunaticCultistPetItem },
+            { NPCID.MoonLordCore, ItemID.MoonLordPetItem }
+        };
+
+        public BossFireworks(Main game) : base(game) { }
 
         public override void Initialize()
         {
-            LoadLockedCharacters();
-            ServerApi.Hooks.ServerJoin.Register(this, OnServerJoin);
+            ServerApi.Hooks.NpcStrike.Register(this, OnNpcStrike);
+            ServerApi.Hooks.NpcAIUpdate.Register(this, OnNpcAIUpdate);
+            ServerApi.Hooks.NpcKilled.Register(this, OnNpcKilled);
+            ServerApi.Hooks.GameUpdate.Register(this, OnGameUpdate);
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                ServerApi.Hooks.ServerJoin.Deregister(this, OnServerJoin);
+                ServerApi.Hooks.NpcStrike.Deregister(this, OnNpcStrike);
+                ServerApi.Hooks.NpcAIUpdate.Deregister(this, OnNpcAIUpdate);
+                ServerApi.Hooks.NpcKilled.Deregister(this, OnNpcKilled);
+                ServerApi.Hooks.GameUpdate.Deregister(this, OnGameUpdate);
             }
             base.Dispose(disposing);
         }
 
-        private void OnServerJoin(JoinEventArgs args)
+        private void OnNpcStrike(NpcStrikeEventArgs args)
         {
-            var player = TShock.Players[args.Who];
-            if (player == null || string.IsNullOrEmpty(player.IP) || string.IsNullOrEmpty(player.Name))
+            NPC npc = args.Npc;
+            if (npc == null || !npc.active || !IsTrackedBoss(npc))
                 return;
 
-            string joiningIp = player.IP;
-            string characterName = player.Name;
-
-            // ยกเว้น IP แอดมิน, สิทธิ์ iplimit.bypass และ IP วงแลน
-            if (IsAdminBypass(player, joiningIp) || IsPrivateOrLocalIp(joiningIp))
+            string playerName = GetAttackerName(args);
+            if (string.IsNullOrWhiteSpace(playerName))
                 return;
 
-            // 1. เช็กว่า IP นี้เคยผูกกับตัวละครอื่นไว้หรือไม่
-            if (LockedCharacters.TryGetValue(joiningIp, out string boundCharacter))
+            int damage = Math.Max(0, args.Damage);
+            if (damage <= 0)
+                return;
+
+            int trackingKey = GetBossTrackingKey(npc);
+
+            if (!_bossDamageTracker.TryGetValue(trackingKey, out Dictionary<string, long> damageByPlayer))
             {
-                if (!string.Equals(boundCharacter, characterName, StringComparison.OrdinalIgnoreCase))
-                {
-                    player.Kick($"IP นี้ถูกผูกกับตัวละคร \"{boundCharacter}\" แล้ว ไม่สามารถเปลี่ยนไปใช้ตัวละครอื่นได้!");
-                    args.Handled = true;
-                    return;
-                }
+                damageByPlayer = new Dictionary<string, long>();
+                _bossDamageTracker[trackingKey] = damageByPlayer;
             }
+
+            if (damageByPlayer.TryGetValue(playerName, out long currentDamage))
+                damageByPlayer[playerName] = currentDamage + damage;
             else
-            {
-                // เข้าครั้งแรกจาก IP นี้ -> ผูกกับตัวละครนี้ทันทีและบันทึกลงไฟล์
-                LockedCharacters[joiningIp] = characterName;
-                SaveLockedCharacters();
-            }
-
-            // 2. เช็ก VPN / Proxy
-            _ = CheckAndKickVpnAsync(args.Who, joiningIp);
+                damageByPlayer[playerName] = damage;
         }
 
-        private void LoadLockedCharacters()
+        private bool IsTrackedBoss(NPC npc)
         {
-            try
-            {
-                lock (FileLock)
-                {
-                    if (!File.Exists(LockFilePath))
-                        return;
+            return npc.boss ||
+                   npc.type == NPCID.EaterofWorldsHead ||
+                   npc.type == NPCID.EaterofWorldsBody ||
+                   npc.type == NPCID.EaterofWorldsTail;
+        }
 
-                    string json = File.ReadAllText(LockFilePath);
-                    var dict = JsonSerializer.Deserialize<Dictionary<string, string>>(json);
-                    if (dict != null)
+        // ใช้ key ร่วมกันสำหรับบอสที่มีหลายส่วน (Eater of Worlds / The Twins)
+        private int GetBossTrackingKey(NPC npc)
+        {
+            if (npc.type == NPCID.EaterofWorldsHead ||
+                npc.type == NPCID.EaterofWorldsBody ||
+                npc.type == NPCID.EaterofWorldsTail)
+            {
+                return -NPCID.EaterofWorldsHead;
+            }
+
+            if (npc.type == NPCID.Retinazer || npc.type == NPCID.Spazmatism)
+            {
+                return -NPCID.Retinazer;
+            }
+
+            return npc.whoAmI;
+        }
+
+        private string GetAttackerName(NpcStrikeEventArgs args)
+        {
+            if (args.Player != null && args.Player.active && !string.IsNullOrWhiteSpace(args.Player.name))
+                return args.Player.name;
+
+            if (args.Npc != null && args.Npc.lastInteraction >= 0 && args.Npc.lastInteraction < Main.maxPlayers)
+            {
+                Player lastPlayer = Main.player[args.Npc.lastInteraction];
+                if (lastPlayer != null && lastPlayer.active && !string.IsNullOrWhiteSpace(lastPlayer.name))
+                    return lastPlayer.name;
+            }
+
+            return null;
+        }
+
+        private void OnGameUpdate(EventArgs args)
+        {
+            for (int i = 0; i < Main.maxNPCs; i++)
+            {
+                NPC npc = Main.npc[i];
+                if (npc == null || !npc.active || !IsTrackedBoss(npc))
+                {
+                    if (_processedBosses.Remove(i))
                     {
-                        LockedCharacters = new ConcurrentDictionary<string, string>(dict, StringComparer.OrdinalIgnoreCase);
+                        _bossDamageTracker.Remove(i);
                     }
                 }
             }
-            catch (Exception ex)
+        }
+
+        private void OnNpcAIUpdate(NpcArgs args)
+        {
+            NPC npc = args.Npc;
+            if (npc == null || !npc.active || !IsTrackedBoss(npc))
+                return;
+
+            if (npc.life <= 0)
             {
-                TShock.Log.ConsoleError($"[IpCharacterLock] Failed to load lock file: {ex.Message}");
+                HandleBossDefeated(npc);
             }
         }
 
-        private void SaveLockedCharacters()
+        private void OnNpcKilled(NpcKilledEventArgs args)
         {
-            try
+            NPC npc = args.npc;
+            if (npc == null || !IsTrackedBoss(npc))
+                return;
+
+            HandleBossDefeated(npc);
+        }
+
+        private void HandleBossDefeated(NPC boss)
+        {
+            // กันกรณี Eater of Worlds หรือ The Twins ที่ยังไม่ตายครบทุกตัว
+            if (!IsBossFullyDefeated(boss))
+                return;
+
+            int trackingKey = GetBossTrackingKey(boss);
+            if (!_processedBosses.Add(trackingKey))
+                return;
+
+            SpawnBossFireworks(boss);
+            BroadcastDefeatAndReward(boss, trackingKey);
+            _bossDamageTracker.Remove(trackingKey);
+        }
+
+        private bool IsBossFullyDefeated(NPC boss)
+        {
+            if (boss.type == NPCID.EaterofWorldsHead ||
+                boss.type == NPCID.EaterofWorldsBody ||
+                boss.type == NPCID.EaterofWorldsTail)
             {
-                lock (FileLock)
+                for (int i = 0; i < Main.maxNPCs; i++)
                 {
-                    Directory.CreateDirectory(TShock.SavePath);
-                    var snapshot = new Dictionary<string, string>(LockedCharacters);
-                    string json = JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true });
-                    File.WriteAllText(LockFilePath, json);
+                    if (i == boss.whoAmI) continue;
+                    NPC other = Main.npc[i];
+                    if (other != null && other.active && other.life > 0 &&
+                        (other.type == NPCID.EaterofWorldsHead ||
+                         other.type == NPCID.EaterofWorldsBody ||
+                         other.type == NPCID.EaterofWorldsTail))
+                    {
+                        return false;
+                    }
                 }
             }
-            catch (Exception ex)
+
+            if (boss.type == NPCID.Retinazer || boss.type == NPCID.Spazmatism)
             {
-                TShock.Log.ConsoleError($"[IpCharacterLock] Failed to save lock file: {ex.Message}");
-            }
-        }
-
-        private bool IsAdminBypass(TSPlayer player, string ip)
-        {
-            return AdminIps.Contains(ip) || player.HasPermission("iplimit.bypass");
-        }
-
-        private async Task CheckAndKickVpnAsync(int playerIndex, string ip)
-        {
-            try
-            {
-                bool isVpn = await IsVpnOrProxyAsync(ip);
-                if (!isVpn)
-                    return;
-
-                var player = TShock.Players[playerIndex];
-                if (player != null && player.Active && player.IP == ip && !IsAdminBypass(player, ip))
+                int siblingType = boss.type == NPCID.Retinazer ? NPCID.Spazmatism : NPCID.Retinazer;
+                for (int i = 0; i < Main.maxNPCs; i++)
                 {
-                    player.Kick("ไม่อนุญาตให้ใช้ VPN หรือ Proxy เข้าเซิร์ฟเวอร์!");
-                    TShock.Log.ConsoleInfo($"[IpCharacterLock] Kicked {player.Name} ({ip}) - VPN/Proxy detected.");
+                    if (i == boss.whoAmI) continue;
+                    NPC other = Main.npc[i];
+                    if (other != null && other.active && other.life > 0 && other.type == siblingType)
+                    {
+                        return false;
+                    }
                 }
             }
-            catch (Exception ex)
+
+            return true;
+        }
+
+        private void SpawnBossFireworks(NPC boss)
+        {
+            int fireworkCount = 12;
+            Vector2 center = boss.Center;
+
+            for (int i = 0; i < fireworkCount; i++)
             {
-                TShock.Log.ConsoleError($"[IpCharacterLock] VPN check error for {ip}: {ex.Message}");
+                int projType = FireworkIds[_rng.Next(FireworkIds.Length)];
+
+                float offsetX = _rng.Next(-90, 91);
+                float offsetY = _rng.Next(-30, 31);
+                float velX = (float)(_rng.NextDouble() * 4.0 - 2.0);
+                float velY = -((float)(_rng.NextDouble() * 6.0 + 7.0));
+
+                int index = Projectile.NewProjectile(
+                    NPC.GetBossSpawnSource(boss.whoAmI),
+                    center.X + offsetX,
+                    center.Y + offsetY,
+                    velX,
+                    velY,
+                    projType,
+                    0,
+                    0f,
+                    Main.myPlayer
+                );
+
+                if (index >= 0 && index < Main.maxProjectiles)
+                {
+                    Main.projectile[index].friendly = true;
+                    Main.projectile[index].hostile = false;
+                    NetMessage.SendData(PacketTypes.ProjectileNew, -1, -1, null, index);
+                }
+            }
+
+            TSPlayer.All.SendInfoMessage($"[FIREWORKS] {boss.FullName.ToUpperInvariant()} HAS BEEN DEFEATED! FIREWORKS LAUNCHING!");
+        }
+
+        private void BroadcastDefeatAndReward(NPC boss, int trackingKey)
+        {
+            int activePlayersCount = TShock.Players.Count(p => p != null && p.Active);
+
+            Dictionary<string, long> damageMap = _bossDamageTracker.TryGetValue(trackingKey, out var map)
+                ? map
+                : new Dictionary<string, long>();
+
+            // โซโล่เมื่อมีผู้ทำดาเมจแค่ 1 คน (หรือออนไลน์คนเดียว)
+            bool isSolo = (damageMap.Count == 1) || (activePlayersCount == 1 && damageMap.Count <= 1);
+
+            if (isSolo)
+            {
+                TSPlayer.All.SendSuccessMessage("You soloed the boss? That's insane!!!!! :3");
+                TSPlayer.All.SendSuccessMessage(" OMGGGGGGG");
+
+                TryGrantSoloMasterPet(boss, damageMap);
+            }
+            else
+            {
+                TSPlayer.All.SendSuccessMessage("YEPPPPP YOU Guys defeated the boss >:D");
+            }
+
+            if (damageMap.Count == 0)
+            {
+                TSPlayer.All.SendInfoMessage("BOSS DAMAGE: NO RECORDED PLAYER DAMAGE.");
+                return;
+            }
+
+            List<KeyValuePair<string, long>> sortedDamage = damageMap
+                .OrderByDescending(kv => kv.Value)
+                .ToList();
+
+            TSPlayer.All.SendInfoMessage($"=== {boss.FullName.ToUpperInvariant()} DAMAGE BREAKDOWN ===");
+            int rank = 1;
+            foreach (var entry in sortedDamage)
+            {
+                TSPlayer.All.SendInfoMessage($"{rank}. {entry.Key}: {entry.Value:N0} DMG");
+                rank++;
             }
         }
 
-        private async Task<bool> IsVpnOrProxyAsync(string ip)
+        private void TryGrantSoloMasterPet(NPC boss, Dictionary<string, long> damageMap)
         {
-            if (IpCache.TryGetValue(ip, out var cached) && cached.ExpireAt > DateTime.UtcNow)
+            // ยกเว้นบอสอีเวนต์ทั้งหมด
+            if (EventBossIds.Contains(boss.type))
+                return;
+
+            if (!MasterBossPetItems.TryGetValue(boss.type, out int petItemId))
+                return;
+
+            TSPlayer soloPlayer = null;
+
+            if (damageMap.Count == 1)
             {
-                return cached.IsVpn;
+                string soloName = damageMap.Keys.First();
+                soloPlayer = TShock.Players.FirstOrDefault(p =>
+                    p != null && p.Active && p.Name.Equals(soloName, StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                soloPlayer = TShock.Players.FirstOrDefault(p => p != null && p.Active);
             }
 
-            string url = $"http://ip-api.com/json/{ip}?fields=status,proxy,hosting";
-            string json = await Http.GetStringAsync(url);
+            if (soloPlayer == null)
+                return;
 
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
+            // เสกไอเทมสัตว์เลี้ยง Master Mode ให้ผู้เล่นโดยตรง (ถ้ากระเป๋าเต็มจะดรอปลงพื้นตรงตัวผู้เล่น)
+            soloPlayer.GiveItem(petItemId, 1);
 
-            if (root.TryGetProperty("status", out var statusProp) && statusProp.GetString() == "success")
-            {
-                bool isProxy = root.TryGetProperty("proxy", out var proxyProp) && proxyProp.GetBoolean();
-                bool isHosting = root.TryGetProperty("hosting", out var hostingProp) && hostingProp.GetBoolean();
-                bool flagged = isProxy || isHosting;
-
-                IpCache[ip] = (flagged, DateTime.UtcNow.AddHours(6));
-                return flagged;
-            }
-
-            return false;
-        }
-
-        private bool IsPrivateOrLocalIp(string ip)
-        {
-            return ip == "127.0.0.1"
-                || ip == "::1"
-                || ip.StartsWith("192.168.")
-                || ip.StartsWith("10.")
-                || ip.StartsWith("172.16.") || ip.StartsWith("172.17.") || ip.StartsWith("172.18.")
-                || ip.StartsWith("172.19.") || ip.StartsWith("172.2") || ip.StartsWith("172.30.") || ip.StartsWith("172.31.");
+            string itemName = Lang.GetItemNameValue(petItemId);
+            TSPlayer.All.SendSuccessMessage(
+                $"[SOLO REWARD] {soloPlayer.Name.ToUpperInvariant()} RECEIVED 100% MASTER BOSS PET: {itemName.ToUpperInvariant()}!"
+            );
         }
     }
 }
