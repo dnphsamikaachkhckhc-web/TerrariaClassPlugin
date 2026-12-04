@@ -15,12 +15,12 @@ namespace BossFireworksPlugin
         public override string Name => "BossFireworks";
         public override string Author => "Shokuya";
         public override string Description => "Launch fireworks, show boss damage, and grant 100% Master Mode boss pet on solo kills (excluding event bosses).";
-        public override Version Version => new Version(1, 2, 0, 0);
+        public override Version Version => new Version(1, 3, 0, 0);
 
         private readonly Random _rng = new Random();
         private readonly HashSet<int> _processedBosses = new HashSet<int>();
 
-        // เก็บดาเมจแยกตาม [whoAmI ของบอส] -> [ชื่อผู้เล่น -> ดาเมจรวม]
+        // เก็บดาเมจแยกตาม [key ของบอส] -> [ชื่อผู้เล่น -> ดาเมจรวม]
         private readonly Dictionary<int, Dictionary<string, long>> _bossDamageTracker =
             new Dictionary<int, Dictionary<string, long>>();
 
@@ -143,7 +143,6 @@ namespace BossFireworksPlugin
                    npc.type == NPCID.EaterofWorldsTail;
         }
 
-        // ใช้ key ร่วมกันสำหรับบอสที่มีหลายส่วน (Eater of Worlds / The Twins)
         private int GetBossTrackingKey(NPC npc)
         {
             if (npc.type == NPCID.EaterofWorldsHead ||
@@ -191,10 +190,13 @@ namespace BossFireworksPlugin
             }
         }
 
-        private void OnNpcAIUpdate(NpcArgs args)
+        private void OnNpcAIUpdate(NpcAIUpdateEventArgs args)
         {
+            if (args?.Npc == null)
+                return;
+
             NPC npc = args.Npc;
-            if (npc == null || !npc.active || !IsTrackedBoss(npc))
+            if (!npc.active || !IsTrackedBoss(npc))
                 return;
 
             if (npc.life <= 0)
@@ -205,8 +207,11 @@ namespace BossFireworksPlugin
 
         private void OnNpcKilled(NpcKilledEventArgs args)
         {
+            if (args?.npc == null)
+                return;
+
             NPC npc = args.npc;
-            if (npc == null || !IsTrackedBoss(npc))
+            if (!IsTrackedBoss(npc))
                 return;
 
             HandleBossDefeated(npc);
@@ -214,7 +219,6 @@ namespace BossFireworksPlugin
 
         private void HandleBossDefeated(NPC boss)
         {
-            // กันกรณี Eater of Worlds หรือ The Twins ที่ยังไม่ตายครบทุกตัว
             if (!IsBossFullyDefeated(boss))
                 return;
 
@@ -309,19 +313,18 @@ namespace BossFireworksPlugin
                 ? map
                 : new Dictionary<string, long>();
 
-            // โซโล่เมื่อมีผู้ทำดาเมจแค่ 1 คน (หรือออนไลน์คนเดียว)
             bool isSolo = (damageMap.Count == 1) || (activePlayersCount == 1 && damageMap.Count <= 1);
 
             if (isSolo)
             {
-                TSPlayer.All.SendSuccessMessage("You soloed the boss? That's insane!!!!! :3");
-                TSPlayer.All.SendSuccessMessage(" OMGGGGGGG");
+                TSPlayer.All.SendSuccessMessage("YOU SOLOED THE BOSS? THAT'S INSANE!!!!! :3");
+                TSPlayer.All.SendSuccessMessage("OMGGGGGGG");
 
                 TryGrantSoloMasterPet(boss, damageMap);
             }
             else
             {
-                TSPlayer.All.SendSuccessMessage("YEPPPPP YOU Guys defeated the boss >:D");
+                TSPlayer.All.SendSuccessMessage("YEPPPPP YOU GUYS DEFEATED THE BOSS >:D");
             }
 
             if (damageMap.Count == 0)
@@ -338,14 +341,13 @@ namespace BossFireworksPlugin
             int rank = 1;
             foreach (var entry in sortedDamage)
             {
-                TSPlayer.All.SendInfoMessage($"{rank}. {entry.Key}: {entry.Value:N0} DMG");
+                TSPlayer.All.SendInfoMessage($"{rank}. {entry.Key.ToUpperInvariant()}: {entry.Value:N0} DMG");
                 rank++;
             }
         }
 
         private void TryGrantSoloMasterPet(NPC boss, Dictionary<string, long> damageMap)
         {
-            // ยกเว้นบอสอีเวนต์ทั้งหมด
             if (EventBossIds.Contains(boss.type))
                 return;
 
@@ -368,7 +370,6 @@ namespace BossFireworksPlugin
             if (soloPlayer == null)
                 return;
 
-            // เสกไอเทมสัตว์เลี้ยง Master Mode ให้ผู้เล่นโดยตรง (ถ้ากระเป๋าเต็มจะดรอปลงพื้นตรงตัวผู้เล่น)
             soloPlayer.GiveItem(petItemId, 1);
 
             string itemName = Lang.GetItemNameValue(petItemId);
