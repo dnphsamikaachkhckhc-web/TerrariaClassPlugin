@@ -16,7 +16,7 @@ namespace BossFireworksPlugin
         public override string Name => "BossFireworks";
         public override string Author => "Shokuya";
         public override string Description => "Launch fireworks, show boss damage, and grant 100% Master Mode boss pet on solo kills (excluding event bosses).";
-        public override Version Version => new Version(1, 4, 0, 0);
+        public override Version Version => new Version(1, 5, 0, 0);
 
         private readonly Random _rng = new Random();
         private readonly HashSet<int> _processedBosses = new HashSet<int>();
@@ -313,7 +313,7 @@ namespace BossFireworksPlugin
                 {
                     Main.projectile[index].friendly = true;
                     Main.projectile[index].hostile = false;
-                    NetMessage.SendData(PacketTypes.ProjectileNew, -1, -1, null, index);
+                    NetMessage.SendData((int)PacketTypes.ProjectileNew, -1, -1, null, index);
                 }
             }
 
