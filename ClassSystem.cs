@@ -6,36 +6,27 @@ using Terraria.DataStructures;
 using Terraria.ID;
 using TerrariaApi.Server;
 
-namespace EyePhase2Pattern
+namespace EyePhase2Sphere
 {
     [ApiVersion(2, 1)]
-    public class EyePhase2Pattern : TerrariaPlugin
+    public class EyePhase2Sphere : TerrariaPlugin
     {
-        public override string Name => "EyePhase2Pattern";
+        public override string Name => "EyePhase2Sphere";
         public override string Author => "Shokuya";
-        public override string Description => "Eye of Cthulhu Phase 2 rework without chat alerts.";
-        public override Version Version => new Version(1, 5, 0, 0);
-
-        private enum BossPhaseState
-        {
-            Normal,
-            Transitioning,
-            HoverAbovePlayer,
-            Dashing
-        }
+        public override string Description => "Eye of Cthulhu normal AI with invulnerability during Phase 2 transformation only, 12584 max HP full heal, and Phantasmal Spheres every 10s.";
+        public override Version Version => new Version(1, 9, 0, 0);
 
         private class EyeState
         {
             public bool Phase2Triggered = false;
-            public BossPhaseState State = BossPhaseState.Normal;
-            public int StateTimerTicks = 0;
-            public int SphereCooldownTicks = 0;
-            public Vector2 DashDirection = Vector2.Zero;
+            public bool IsTransforming = false;
+            public int TransformSafetyTicks = 0;
+            public int SphereCooldownTicks = 600;
         }
 
         private readonly Dictionary<int, EyeState> _eyeStates = new Dictionary<int, EyeState>();
 
-        public EyePhase2Pattern(Main game) : base(game) { }
+        public EyePhase2Sphere(Main game) : base(game) { }
 
         public override void Initialize()
         {
@@ -93,13 +84,13 @@ namespace EyePhase2Pattern
                 _eyeStates[npc.whoAmI] = st;
             }
 
-            // เข้าสู่เฟส 2 ครั้งแรก: อมตะชั่วคราว + เพิ่มเลือดสูงสุดจาก 4641 เป็น 12584 และฮีล 100%
+            // เข้าสู่เฟส 2 ครั้งเดียว: เพิ่มเลือดสูงสุดจาก 4641 เป็น 12584, ฮีลเต็ม 100% และเริ่มท่าเปลี่ยนเฟส (อมตะ)
             if (!st.Phase2Triggered && (npc.life <= 4641 / 2 || npc.ai[0] >= 1f))
             {
                 st.Phase2Triggered = true;
-                st.State = BossPhaseState.Transitioning;
-                st.StateTimerTicks = 60; // อมตะช่วงเข้าสู่เฟส 2 นาน 1 วินาที (60 ticks)
-                st.SphereCooldownTicks = 600; // เสก Phantasmal Sphere ทุก 10 วินาที (600 ticks)
+                st.IsTransforming = true;
+                st.TransformSafetyTicks = 180; // กันค้างสูงสุด 3 วินาที (180 ticks) เผื่อ ai ของบอสไม่เปลี่ยนค่า
+                st.SphereCooldownTicks = 600; // ทุก 10 วินาที (600 ticks)
 
                 npc.lifeMax = 12584;
                 npc.life = 12584;
@@ -108,84 +99,42 @@ namespace EyePhase2Pattern
                 NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
             }
 
-            if (!st.Phase2Triggered)
-                return;
-
-            Player target = FindNearestAlivePlayer(npc.Center);
-            if (target == null)
-                return;
-
-            switch (st.State)
+            // ช่วงทำท่าเปลี่ยนเฟส: คงสถานะอมตะจนกว่าจะทำท่าเปลี่ยนเฟสเสร็จ
+            if (st.IsTransforming)
             {
-                case BossPhaseState.Transitioning:
-                    npc.dontTakeDamage = true;
-                    npc.velocity *= 0.85f;
-                    st.StateTimerTicks--;
+                npc.dontTakeDamage = true;
+                st.TransformSafetyTicks--;
 
-                    if (st.StateTimerTicks <= 0)
-                    {
-                        npc.dontTakeDamage = false;
-                        st.State = BossPhaseState.HoverAbovePlayer;
-                        st.StateTimerTicks = 180; // อยู่บนหัวและพุ่งชนภายใน 3 วินาที (180 ticks)
-                        NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
-                    }
-                    break;
-
-                case BossPhaseState.HoverAbovePlayer:
+                // ใน AI ปกติของ Eye of Cthulhu ช่วงเปลี่ยนเฟส ai[0] มักอยู่ช่วง 1f..2f และเมื่อแปลงร่างเสร็จจะไปต่อที่ >= 3f
+                // หรือเมื่อครบเวลาท่าเปลี่ยนเฟส
+                bool finishedAnimation = npc.ai[0] >= 3f || st.TransformSafetyTicks <= 0;
+                if (finishedAnimation)
+                {
+                    st.IsTransforming = false;
                     npc.dontTakeDamage = false;
+                    NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
+                }
+            }
+            else if (npc.dontTakeDamage)
+            {
+                npc.dontTakeDamage = false;
+                NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
+            }
 
-                    Vector2 abovePos = target.Center + new Vector2(0f, -180f);
-                    npc.velocity = (abovePos - npc.Center) * 0.14f;
-
-                    Vector2 lookDir = target.Center - npc.Center;
-                    if (lookDir != Vector2.Zero)
-                        npc.rotation = (float)Math.Atan2(lookDir.Y, lookDir.X) - MathHelper.PiOver2;
-
-                    st.SphereCooldownTicks--;
-                    if (st.SphereCooldownTicks <= 0)
-                    {
-                        st.SphereCooldownTicks = 600;
-                        SpawnPhantasmalSphereAbovePlayer(target);
-                    }
-
-                    st.StateTimerTicks--;
-                    if (st.StateTimerTicks <= 0)
-                    {
-                        Vector2 dashVec = target.Center - npc.Center;
-                        if (dashVec == Vector2.Zero)
-                            dashVec = new Vector2(0f, 1f);
-                        dashVec.Normalize();
-
-                        st.DashDirection = dashVec;
-                        npc.velocity = st.DashDirection * 24f;
-                        st.State = BossPhaseState.Dashing;
-                        st.StateTimerTicks = 35;
-                        NetMessage.SendData(MessageID.SyncNPC, -1, -1, null, npc.whoAmI);
-                    }
-                    break;
-
-                case BossPhaseState.Dashing:
-                    npc.velocity = st.DashDirection * 24f;
-                    npc.rotation = (float)Math.Atan2(npc.velocity.Y, npc.velocity.X) - MathHelper.PiOver2;
-
-                    st.SphereCooldownTicks--;
-                    if (st.SphereCooldownTicks <= 0)
-                    {
-                        st.SphereCooldownTicks = 600;
-                        SpawnPhantasmalSphereAbovePlayer(target);
-                    }
-
-                    st.StateTimerTicks--;
-                    if (st.StateTimerTicks <= 0)
-                    {
-                        st.State = BossPhaseState.HoverAbovePlayer;
-                        st.StateTimerTicks = 180;
-                    }
-                    break;
+            // เสก Phantasmal Sphere บนตำแหน่งผู้เล่นทุก 10 วินาที โดยไม่ทับ AI ปกติของบอสตา
+            st.SphereCooldownTicks--;
+            if (st.SphereCooldownTicks <= 0)
+            {
+                st.SphereCooldownTicks = 600;
+                Player target = FindNearestAlivePlayer(npc.Center);
+                if (target != null)
+                {
+                    SummonPhantasmalSphereOnPlayer(target);
+                }
             }
         }
 
-        private void SpawnPhantasmalSphereAbovePlayer(Player target)
+        private void SummonPhantasmalSphereOnPlayer(Player target)
         {
             if (target == null || !target.active || target.dead)
                 return;
