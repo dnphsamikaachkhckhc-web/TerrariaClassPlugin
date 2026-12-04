@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ID;
@@ -15,7 +16,7 @@ namespace BossFireworksPlugin
         public override string Name => "BossFireworks";
         public override string Author => "Shokuya";
         public override string Description => "Launch fireworks, show boss damage, and grant 100% Master Mode boss pet on solo kills (excluding event bosses).";
-        public override Version Version => new Version(1, 3, 0, 0);
+        public override Version Version => new Version(1, 4, 0, 0);
 
         private readonly Random _rng = new Random();
         private readonly HashSet<int> _processedBosses = new HashSet<int>();
@@ -190,13 +191,27 @@ namespace BossFireworksPlugin
             }
         }
 
-        private void OnNpcAIUpdate(NpcAIUpdateEventArgs args)
+        private static NPC ExtractNpcFromArgs(EventArgs args)
         {
-            if (args?.Npc == null)
-                return;
+            if (args == null)
+                return null;
 
-            NPC npc = args.Npc;
-            if (!npc.active || !IsTrackedBoss(npc))
+            Type t = args.GetType();
+            PropertyInfo prop = t.GetProperty("Npc", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (prop?.GetValue(args) is NPC propNpc)
+                return propNpc;
+
+            FieldInfo field = t.GetField("Npc", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (field?.GetValue(args) is NPC fieldNpc)
+                return fieldNpc;
+
+            return null;
+        }
+
+        private void OnNpcAIUpdate(EventArgs args)
+        {
+            NPC npc = ExtractNpcFromArgs(args);
+            if (npc == null || !npc.active || !IsTrackedBoss(npc))
                 return;
 
             if (npc.life <= 0)
