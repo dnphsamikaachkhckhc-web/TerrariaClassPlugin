@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Terraria;
+using Terraria.DataStructures;
 using Terraria.ID;
 using TerrariaApi.Server;
 
@@ -13,7 +14,7 @@ namespace EyePhase2Pattern
         public override string Name => "EyePhase2Pattern";
         public override string Author => "Shokuya";
         public override string Description => "Eye of Cthulhu Phase 2 rework without chat alerts.";
-        public override Version Version => new Version(1, 4, 0, 0);
+        public override Version Version => new Version(1, 5, 0, 0);
 
         private enum BossPhaseState
         {
@@ -197,14 +198,13 @@ namespace EyePhase2Pattern
             velocity *= 12f;
 
             int projIndex = Projectile.NewProjectile(
-                spawnPos.X,
-                spawnPos.Y,
-                velocity.X,
-                velocity.Y,
-                ProjectileID.PhantasmalSphere,
+                (IEntitySource)null,
+                spawnPos,
+                velocity,
+                (int)ProjectileID.PhantasmalSphere,
                 45,
                 2f,
-                Main.myPlayer
+                (int)Main.myPlayer
             );
 
             if (projIndex >= 0 && projIndex < Main.maxProjectiles)
