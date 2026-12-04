@@ -1,0 +1,14 @@
+/workspaces/TerrariaClassPlugin/bin/Release/net9.0/HttpServer.dll
+/workspaces/TerrariaClassPlugin/bin/Release/net9.0/ClassSystem.deps.json
+/workspaces/TerrariaClassPlugin/bin/Release/net9.0/ClassSystem.dll
+/workspaces/TerrariaClassPlugin/bin/Release/net9.0/ClassSystem.pdb
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.csproj.AssemblyReference.cache
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.GeneratedMSBuildEditorConfig.editorconfig
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.AssemblyInfoInputs.cache
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.AssemblyInfo.cs
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.csproj.CoreCompileInputs.cache
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.sourcelink.json
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.dll
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/refint/ClassSystem.dll
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ClassSystem.pdb
+/workspaces/TerrariaClassPlugin/obj/Release/net9.0/ref/ClassSystem.dll

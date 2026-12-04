@@ -42,8 +42,8 @@ namespace ClassSystemPlugin
     {
         public override string Name => "ClassSystem";
         public override string Author => "CustomDev";
-        public override string Description => "Class & starter-choice (/ch 1|2) system with SQLite persistence, boss-gated Life Crystal quotas (3 base + 2 per boss up to 15), guaranteed 15s Cursed debuff & 2s crystal refund on any over-phase Life Crystal use, per-class/pack Max HP caps (Melee /ch 1 up to 460, Melee /ch 2 starts at 100 with permanent Bleeding), Summoner /ch 1 Foxparks starter (ID 5664), multiplayer death-desync fix, cross-class item ejection, and 1-10s scaling true-damage (1..10) Webbed punishment for wearing debuff-cleansing items.";
-        public override Version Version => new Version(18, 18, 6);
+        public override string Description => "Class & starter-choice (/ch 1|2) system with SQLite persistence, boss-gated Life Crystal quotas (3 base + 2 per boss up to 15), guaranteed 15s Cursed debuff & 2s crystal refund on any over-phase Life Crystal use, strict Max HP cap enforcement against spam-clicking, per-class/pack Max HP caps, Summoner /ch 1 Foxparks starter (ID 5664), multiplayer death-desync fix, cross-class item ejection, and 1-10s scaling true-damage (1..10) Webbed punishment for wearing debuff-cleansing items.";
+        public override Version Version => new Version(18, 18, 7);
 
         private const string ClassSelectPrompt =
             "Chat by Shokuya :3 Please select your class >w<\n" +
@@ -403,6 +403,37 @@ namespace ClassSystemPlugin
             return Math.Min(GetUnlockedLifeCrystalLimit(), Math.Max(0, (clampedMax - starter) / HpPerLifeCrystal));
         }
 
+        private void SyncPlayerHpToClientAndServer(TSPlayer player)
+        {
+            if (player?.TPlayer == null || !player.Active) return;
+            NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
+            NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+        }
+
+        private void ForceClampPlayerHpNow(TSPlayer player, PlayerClassState state, bool sendSync = true)
+        {
+            if (player?.TPlayer == null || !player.Active) return;
+            int? starterMaxHp = GetClassStarterMaxHp(state);
+            if (!starterMaxHp.HasValue) return;
+
+            int targetMaxHp = GetClampedMaxHpForPlayer(player, state);
+            var tPlayer = player.TPlayer;
+
+            tPlayer.statLifeMax = targetMaxHp;
+            tPlayer.statLifeMax2 = targetMaxHp;
+            if (!tPlayer.dead && tPlayer.statLife > targetMaxHp)
+            {
+                tPlayer.statLife = targetMaxHp;
+            }
+
+            _lastAppliedMaxHp[player.Index] = targetMaxHp;
+
+            if (sendSync)
+            {
+                SyncPlayerHpToClientAndServer(player);
+            }
+        }
+
         private bool ConsumeOneLifeCrystalFromPlayer(TSPlayer player)
         {
             if (player?.TPlayer == null) return false;
@@ -452,28 +483,44 @@ namespace ClassSystemPlugin
             int? maxAllowedHp = GetClassMaxAllowedHp(state);
             if (!maxAllowedHp.HasValue) return;
 
-            var heldItem = player.TPlayer.HeldItem;
-            bool holdingCrystal = heldItem != null && !heldItem.IsAir && heldItem.type == ItemID.LifeCrystal && player.TPlayer.controlUseItem;
-            if (!holdingCrystal) return;
-
             int currentMax = GetClampedMaxHpForPlayer(player, state);
             int usedCrystals = GetUsedLifeCrystalsCount(player, state);
             int phaseLimit = GetUnlockedLifeCrystalLimit();
 
             bool isOverPhaseQuota = (usedCrystals >= phaseLimit || currentMax >= maxAllowedHp.Value);
+
+            // หากแตะขีดจำกัดของเฟสแล้ว ให้บังคับคงค่า Max HP และบล็อกการใช้ซ้ำทันที
+            if (isOverPhaseQuota &&
+                (player.TPlayer.statLifeMax > maxAllowedHp.Value ||
+                 player.TPlayer.statLifeMax2 > maxAllowedHp.Value ||
+                 player.TPlayer.statLife > maxAllowedHp.Value))
+            {
+                ForceClampPlayerHpNow(player, state, true);
+            }
+
+            var heldItem = player.TPlayer.HeldItem;
+            bool holdingCrystal = heldItem != null && !heldItem.IsAir && heldItem.type == ItemID.LifeCrystal && player.TPlayer.controlUseItem;
+            if (!holdingCrystal) return;
+
             bool isAboveVanilla400Upgrade = (!isOverPhaseQuota && maxAllowedHp.Value > 400 && currentMax >= 400);
 
             if (!isOverPhaseQuota && !isAboveVanilla400Upgrade) return;
 
             if (_crystalUseTriggerCooldown.TryGetValue(player.Index, out DateTime lastUse) &&
-                (DateTime.UtcNow - lastUse).TotalMilliseconds < 400)
+                (DateTime.UtcNow - lastUse).TotalMilliseconds < 350)
             {
+                if (isOverPhaseQuota)
+                {
+                    player.TPlayer.controlUseItem = false;
+                    ForceClampPlayerHpNow(player, state, true);
+                }
                 return;
             }
             _crystalUseTriggerCooldown[player.Index] = DateTime.UtcNow;
 
             if (isOverPhaseQuota)
             {
+                player.TPlayer.controlUseItem = false;
                 bool consumed = ConsumeOneLifeCrystalFromPlayer(player);
                 TriggerOverLimitLifeCrystalPenalty(player, state, consumed ? 1 : 0);
                 return;
@@ -487,8 +534,7 @@ namespace ClassSystemPlugin
             player.TPlayer.statLife = newMaxHp;
             _lastAppliedMaxHp[player.Index] = newMaxHp;
 
-            NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-            NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+            SyncPlayerHpToClientAndServer(player);
 
             int updatedUsedCrystals = GetUsedLifeCrystalsCount(player, state);
             player.SendSuccessMessage($"[ClassSystem] Life Crystal absorbed! Max HP: {newMaxHp}/{maxAllowedHp.Value} (Life Crystals: {updatedUsedCrystals}/{phaseLimit}).");
@@ -498,7 +544,7 @@ namespace ClassSystemPlugin
         {
             if (player == null || !player.Active || player.TPlayer == null || IsPlayerDeadState(player)) return;
 
-            MaintainClassMaxHp(player, state);
+            ForceClampPlayerHpNow(player, state, true);
 
             _cursedPenaltyUntilUtc[player.Index] = DateTime.UtcNow.AddSeconds(CursedPenaltySeconds);
             ForceSyncBuffToPlayer(player, BuffID.Cursed, CursedPenaltyTicks);
@@ -667,8 +713,7 @@ namespace ClassSystemPlugin
                 return;
             }
 
-            NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-            NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+            SyncPlayerHpToClientAndServer(player);
         }
 
         private void KillPlayerFromPunishment(TSPlayer player)
@@ -683,8 +728,7 @@ namespace ClassSystemPlugin
             {
                 player.TPlayer.dead = true;
                 player.TPlayer.statLife = 0;
-                NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-                NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+                SyncPlayerHpToClientAndServer(player);
                 NetMessage.SendData(118, -1, -1, Terraria.Localization.NetworkText.FromLiteral($"{player.Name} was tangled in webs by true damage for wearing a debuff-clearing item."), player.Index, 0, 0, 0);
             }
         }
@@ -843,8 +887,7 @@ namespace ClassSystemPlugin
 
             _lastAppliedMaxHp[player.Index] = targetMaxHp;
 
-            NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-            NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+            SyncPlayerHpToClientAndServer(player);
         }
 
         private void MaintainClassMaxHp(TSPlayer player, PlayerClassState state)
@@ -854,13 +897,20 @@ namespace ClassSystemPlugin
             var tPlayer = player.TPlayer;
             if (tPlayer.dead || tPlayer.statLife <= 0) return;
 
-            if (_recentDamageGraceUntil.TryGetValue(player.Index, out DateTime graceUntil) && DateTime.UtcNow < graceUntil)
-                return;
-
             int? starterMaxHp = GetClassStarterMaxHp(state);
             if (!starterMaxHp.HasValue) return;
 
             int targetMaxHp = GetClampedMaxHpForPlayer(player, state);
+
+            // หากค่า statLifeMax หรือ statLifeMax2 ทะลุเพดาน ให้บังคับกดลงทันทีโดยไม่รอ grace period
+            if (tPlayer.statLifeMax > targetMaxHp || tPlayer.statLifeMax2 > targetMaxHp)
+            {
+                ForceClampPlayerHpNow(player, state, true);
+                return;
+            }
+
+            if (_recentDamageGraceUntil.TryGetValue(player.Index, out DateTime graceUntil) && DateTime.UtcNow < graceUntil)
+                return;
 
             bool maxChanged = false;
             if (tPlayer.statLifeMax != targetMaxHp)
@@ -884,7 +934,7 @@ namespace ClassSystemPlugin
                 _lastAppliedMaxHp[player.Index] = targetMaxHp;
                 if (!tPlayer.dead && tPlayer.statLife > 0)
                 {
-                    NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
+                    SyncPlayerHpToClientAndServer(player);
                 }
             }
         }
@@ -967,8 +1017,7 @@ namespace ClassSystemPlugin
                                 player.TPlayer.statLife = targetMax;
                             }
                             _lastAppliedMaxHp[player.Index] = targetMax;
-                            NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-                            NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+                            SyncPlayerHpToClientAndServer(player);
                         }
                         EnsurePermanentClassBuffs(player, dbState, true);
                     }
@@ -1018,8 +1067,7 @@ namespace ClassSystemPlugin
                     if (player.TPlayer.statLife < player.TPlayer.statLifeMax2)
                     {
                         player.TPlayer.statLife = player.TPlayer.statLifeMax2;
-                        NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-                        NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+                        SyncPlayerHpToClientAndServer(player);
                     }
                 }
             }
@@ -1508,8 +1556,7 @@ namespace ClassSystemPlugin
                 if (actualRefund > 0 && !player.TPlayer.dead && player.TPlayer.statLife > 0)
                 {
                     player.TPlayer.statLife = Math.Min(player.TPlayer.statLifeMax2, player.TPlayer.statLife + actualRefund);
-                    NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-                    NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+                    SyncPlayerHpToClientAndServer(player);
                 }
             }
         }
@@ -1565,8 +1612,7 @@ namespace ClassSystemPlugin
                     if (newLife > tPlayer.statLife && !tPlayer.dead && tPlayer.statLife > 0)
                     {
                         tPlayer.statLife = newLife;
-                        NetMessage.SendData((int)PacketTypes.PlayerHp, -1, -1, null, player.Index);
-                        NetMessage.SendData((int)PacketTypes.PlayerHp, player.Index, -1, null, player.Index);
+                        SyncPlayerHpToClientAndServer(player);
                     }
                 }
                 _honeyRegenAccumulator[player.Index] = acc;
@@ -2332,7 +2378,7 @@ namespace ClassSystemPlugin
                     EnforceAllowedInventory(args.Player, savedState.ClassName);
                     if (!IsPlayerDeadState(args.Player))
                     {
-                        MaintainClassMaxHp(args.Player, savedState);
+                        ForceClampPlayerHpNow(args.Player, savedState, true);
                         EnsurePermanentClassBuffs(args.Player, savedState, true);
                         MaintainDebuffClearPunishment(args.Player, savedState);
                     }
